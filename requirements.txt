@@ -1,0 +1,5 @@
+streamlit>=1.38.0
+sherpa-onnx>=1.10.0
+huggingface_hub>=0.25.0
+soundfile>=0.12.1
+numpy>=1.26.0
