@@ -21,37 +21,34 @@ except ImportError:
     sd = None
 
 st.set_page_config(
-    page_title="Perkutut TDT - Real-Time Meeting Subtitles",
+    page_title="Perkutut TDT v1.0 - Real-Time Meeting Subtitles",
     page_icon="🎙️",
     layout="wide",
 )
 
 
-# ---------------------------------------------------------
-# 1. Loader Model Sherpa-ONNX (Cached)
-# ---------------------------------------------------------
-@st.cache_resource(show_spinner="Memuat model Perkutut TDT 0.6B dari cache lokal...")
-def load_recognizer(num_threads: int = 4) -> sherpa_onnx.OfflineRecognizer:
+@st.cache_resource(show_spinner="Memuat model Perkutut TDT 0.6B v1.0 (sel_int8)...")
+def load_recognizer(num_threads: int = 8) -> sherpa_onnx.OfflineRecognizer:
     model_dir = snapshot_download(
-        repo_id="Xavrir/Beo-tdt-0.6b-v1",
-        allow_patterns=["releases/v0.1-pilot/sherpa_onnx_fp32/*"],
+        repo_id="Xavrir/perkutut-tdt-0.6b-v1",
+        allow_patterns=["releases/v1.0/sherpa_onnx/*"],
     )
-    base = os.path.join(model_dir, "releases", "v0.1-pilot", "sherpa_onnx_fp32")
+    base = os.path.join(model_dir, "releases", "v1.0", "sherpa_onnx")
 
     return sherpa_onnx.OfflineRecognizer.from_transducer(
-        encoder=os.path.join(base, "encoder.onnx"),
+        encoder=os.path.join(base, "encoder.int8.onnx"),
         decoder=os.path.join(base, "decoder.onnx"),
         joiner=os.path.join(base, "joiner.onnx"),
         tokens=os.path.join(base, "tokens.txt"),
+        model_type="nemo_transducer",
+        sample_rate=16000,
+        feature_dim=128,
+        decoding_method="greedy_search",
         num_threads=num_threads,
         provider="cpu",
-        model_type="nemo_transducer",
     )
 
 
-# ---------------------------------------------------------
-# 2. Server Lokal Mini untuk Sinkronisasi Video & Cue JSON
-# ---------------------------------------------------------
 @st.cache_resource
 def get_media_sync_server():
     shared_state = {
@@ -59,13 +56,13 @@ def get_media_sync_server():
         "cues": [],
         "done": False,
         "progress": 0.0,
-        "rtf": 0.0,
+        "rtfx": 0.0,
         "job_id": 0,
     }
 
     class SyncHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
-            pass  # Matikan log HTTP agar terminal bersih
+            pass
 
         def do_GET(self):
             if self.path.startswith("/status"):
@@ -74,7 +71,7 @@ def get_media_sync_server():
                         "cues": shared_state["cues"],
                         "done": shared_state["done"],
                         "progress": shared_state["progress"],
-                        "rtf": shared_state["rtf"],
+                        "rtfx": shared_state["rtfx"],
                     }
                 ).encode("utf-8")
                 self.send_response(200)
@@ -155,11 +152,8 @@ def get_media_sync_server():
     return port, shared_state
 
 
-# ---------------------------------------------------------
-# 3. Utilitas Audio & Format Subtitle
-# ---------------------------------------------------------
 def extract_audio_16k_mono(
-    video_path: str, wav_path: str, apply_denoise: bool = True
+    video_path: str, wav_path: str, apply_denoise: bool = False
 ) -> None:
     cmd = ["ffmpeg", "-y", "-i", video_path, "-vn"]
     if apply_denoise:
@@ -173,13 +167,127 @@ def extract_audio_16k_mono(
         )
 
 
-def decode_chunk(
+def decode_with_timestamps(
     recognizer: sherpa_onnx.OfflineRecognizer, audio_chunk: np.ndarray, sr: int = 16000
-) -> str:
+):
     stream = recognizer.create_stream()
     stream.accept_waveform(sr, audio_chunk)
     recognizer.decode_stream(stream)
-    return stream.result.text.strip()
+    return stream.result
+
+
+def decode_text(
+    recognizer: sherpa_onnx.OfflineRecognizer, audio_chunk: np.ndarray, sr: int = 16000
+) -> str:
+    return decode_with_timestamps(recognizer, audio_chunk, sr).text.strip()
+
+
+def find_pause_aware_segments(
+    audio: np.ndarray,
+    sr: int,
+    min_chunk_sec: float = 12.0,
+    max_chunk_sec: float = 28.0,
+    single_shot_limit_sec: float = 36.0,
+) -> list[tuple[int, int]]:
+    """Split long audio at low-energy pauses so words are not cut mid-syllable."""
+    total_samples = len(audio)
+    total_sec = total_samples / sr
+    if total_sec <= single_shot_limit_sec:
+        return [(0, total_samples)]
+
+    win = int(0.05 * sr)
+    n_frames = total_samples // win
+    if n_frames <= 0:
+        return [(0, total_samples)]
+
+    trimmed = audio[: n_frames * win].reshape(n_frames, win)
+    rms = np.sqrt(np.mean(trimmed * trimmed, axis=1))
+
+    segments = []
+    cur = 0
+    while cur < total_samples:
+        rem_sec = (total_samples - cur) / sr
+        if rem_sec <= max_chunk_sec:
+            segments.append((cur, total_samples))
+            break
+        f_start = min(int((cur / sr + min_chunk_sec) / 0.05), n_frames - 1)
+        f_end = min(int((cur / sr + max_chunk_sec) / 0.05), n_frames - 1)
+        best_rel = int(np.argmin(rms[f_start : f_end + 1]))
+        cut_sample = (f_start + best_rel) * win
+        if cut_sample <= cur:
+            cut_sample = min(cur + int(max_chunk_sec * sr), total_samples)
+        segments.append((cur, cut_sample))
+        cur = cut_sample
+
+    return segments
+
+
+def tokens_to_subtitle_cues(
+    tokens: list[str],
+    timestamps: list[float],
+    offset_sec: float,
+    chunk_end_sec: float,
+    max_cue_sec: float = 4.0,
+    max_words_per_cue: int = 14,
+    pause_gap_sec: float = 0.75,
+) -> list[dict]:
+    """Assemble SentencePiece tokens into word-timed cues without slicing audio."""
+    if not tokens or len(tokens) != len(timestamps):
+        return []
+
+    words = []
+    for tok, ts in zip(tokens, timestamps):
+        abs_t = offset_sec + float(ts)
+        # SentencePiece word boundary starts with a leading space or U+2581
+        starts_word = tok.startswith(" ") or tok.startswith("\u2581")
+        piece = tok.lstrip(" \u2581")
+        if not piece:
+            continue
+        if starts_word or not words:
+            words.append({"text": piece, "start": abs_t, "end": abs_t + 0.08})
+        else:
+            words[-1]["text"] += piece
+            words[-1]["end"] = abs_t + 0.08
+
+    if not words:
+        return []
+
+    for i in range(len(words) - 1):
+        words[i]["end"] = max(words[i]["end"], min(words[i + 1]["start"], words[i]["start"] + 1.2))
+    words[-1]["end"] = min(chunk_end_sec, max(words[-1]["end"], words[-1]["start"] + 0.35))
+
+    cues = []
+    buf = []
+    for idx, w in enumerate(words):
+        if buf:
+            gap = w["start"] - buf[-1]["end"]
+            dur = w["end"] - buf[0]["start"]
+            prev_ended_sentence = buf[-1]["text"][-1] in ".?!"
+            if (
+                (prev_ended_sentence and len(buf) >= 2)
+                or gap >= pause_gap_sec
+                or dur >= max_cue_sec
+                or len(buf) >= max_words_per_cue
+            ):
+                cues.append(
+                    {
+                        "start": buf[0]["start"],
+                        "end": buf[-1]["end"],
+                        "text": " ".join(x["text"] for x in buf),
+                    }
+                )
+                buf = []
+        buf.append(w)
+
+    if buf:
+        cues.append(
+            {
+                "start": buf[0]["start"],
+                "end": buf[-1]["end"],
+                "text": " ".join(x["text"] for x in buf),
+            }
+        )
+    return cues
 
 
 def background_transcribe_video(
@@ -187,22 +295,21 @@ def background_transcribe_video(
     recognizer: sherpa_onnx.OfflineRecognizer,
     shared_state: dict,
     job_id: int,
-    chunk_sec: float = 3.5,
-    silence_threshold: float = 0.003,
+    max_cue_sec: float = 4.0,
+    silence_threshold: float = 0.002,
 ):
     audio, sr = sf.read(wav_path, dtype="float32", always_2d=True)
     audio = audio[:, 0]
     total_samples = len(audio)
-    chunk_samples = int(chunk_sec * sr)
+    segments = find_pause_aware_segments(audio, sr)
 
     total_infer = 0.0
     cues = []
 
-    for start_idx in range(0, total_samples, chunk_samples):
+    for start_idx, end_idx in segments:
         if shared_state["job_id"] != job_id:
-            return  # Hentikan jika pengguna mengunggah video baru
+            return
 
-        end_idx = min(start_idx + chunk_samples, total_samples)
         chunk = audio[start_idx:end_idx]
         start_sec = start_idx / sr
         end_sec = end_idx / sr
@@ -210,15 +317,25 @@ def background_transcribe_video(
         rms = float(np.sqrt(np.mean(np.square(chunk))))
         if rms >= silence_threshold and len(chunk) > int(0.3 * sr):
             t0 = time.perf_counter()
-            text = decode_chunk(recognizer, chunk, sr)
+            res = decode_with_timestamps(recognizer, chunk, sr)
             total_infer += time.perf_counter() - t0
 
-            if text:
-                cues.append({"start": start_sec, "end": end_sec, "text": text})
+            chunk_cues = tokens_to_subtitle_cues(
+                list(res.tokens),
+                list(res.timestamps),
+                offset_sec=start_sec,
+                chunk_end_sec=end_sec,
+                max_cue_sec=max_cue_sec,
+            )
+            if chunk_cues:
+                cues.extend(chunk_cues)
+                shared_state["cues"] = list(cues)
+            elif res.text.strip():
+                cues.append({"start": start_sec, "end": end_sec, "text": res.text.strip()})
                 shared_state["cues"] = list(cues)
 
         shared_state["progress"] = min(end_idx / total_samples, 1.0)
-        shared_state["rtf"] = total_infer / end_sec if end_sec > 0 else 0.0
+        shared_state["rtfx"] = end_sec / total_infer if total_infer > 0 else 0.0
 
     shared_state["done"] = True
 
@@ -292,7 +409,7 @@ def render_synced_video_player(port: int, job_id: int):
       }}
       .subtitle-pill {{
         display: inline-block;
-        background: rgba(10, 12, 18, 0.84);
+        background: rgba(10, 12, 18, 0.86);
         color: #ffffff;
         padding: 8px 16px;
         border-radius: 8px;
@@ -301,7 +418,6 @@ def render_synced_video_player(port: int, job_id: int):
         line-height: 1.45;
         text-shadow: 0 1px 2px rgba(0,0,0,0.9);
         backdrop-filter: blur(4px);
-        transition: opacity 0.12s ease;
       }}
       .subtitle-pill:empty {{
         display: none;
@@ -368,7 +484,7 @@ def render_synced_video_player(port: int, job_id: int):
     <body>
       <div class="layout">
         <div class="video-wrapper">
-          <video id="meetingVideo" controls autoplay playsinline src="http://127.0.0.1:{port}/video?job={job_id}"></video>
+          <video id="meetingVideo" controls playsinline src="http://127.0.0.1:{port}/video?job={job_id}"></video>
           <div class="subtitle-overlay">
             <span id="liveCaption" class="subtitle-pill"></span>
           </div>
@@ -380,7 +496,7 @@ def render_synced_video_player(port: int, job_id: int):
             <span class="badge" id="statusBadge">Memproses...</span>
           </div>
           <div id="cueList">
-            <div class="placeholder">Putar video — subtitle parsial akan muncul otomatis mengikuti ucapan...</div>
+            <div class="placeholder">Memproses transkrip dengan Perkutut v1.0...</div>
           </div>
         </div>
       </div>
@@ -389,13 +505,11 @@ def render_synced_video_player(port: int, job_id: int):
         const video = document.getElementById("meetingVideo");
         const captionEl = document.getElementById("liveCaption");
         const cueListEl = document.getElementById("cueList");
-        const panelEl = document.getElementById("transcriptPanel");
         const statusBadge = document.getElementById("statusBadge");
 
         let cues = [];
         let isDone = false;
-        let lastRenderedCount = -1;
-        let lastActiveIdx = -1;
+        let lastRenderedKey = "";
 
         function fmtTime(sec) {{
           const m = Math.floor(sec / 60).toString().padStart(2, "0");
@@ -403,7 +517,6 @@ def render_synced_video_player(port: int, job_id: int):
           return `${{m}}:${{s}}`;
         }}
 
-        // Ambil hasil transkripsi progresif dari backend Python
         async function pollStatus() {{
           try {{
             const res = await fetch("http://127.0.0.1:{port}/status?t=" + Date.now());
@@ -412,61 +525,39 @@ def render_synced_video_player(port: int, job_id: int):
             isDone = data.done;
             const pct = Math.round((data.progress || 0) * 100);
             statusBadge.textContent = isDone
-              ? `Selesai (RTF ${{data.rtf.toFixed(2)}}x)`
+              ? `Selesai (${{(data.rtfx || 0).toFixed(1)}}x real-time)`
               : `Decoding ${{pct}}%`;
           }} catch (e) {{}}
           if (!isDone) {{
-            setTimeout(pollStatus, 300);
+            setTimeout(pollStatus, 250);
           }}
         }}
 
-        // Sinkronkan subtitle & daftar teks dengan detik video yang sedang diputar
         function syncWithPlayback() {{
           const t = video.currentTime || 0;
 
-          // 1. Cari subtitle aktif untuk overlay di video
           let activeIdx = -1;
           for (let i = 0; i < cues.length; i++) {{
-            if (t >= cues[i].start && t <= cues[i].end + 0.35) {{
+            if (t >= cues[i].start - 0.08 && t <= cues[i].end + 0.35) {{
               activeIdx = i;
               break;
             }}
           }}
 
-          if (activeIdx !== -1) {{
-            const c = cues[activeIdx];
-            const words = c.text.split(/\\s+/);
-            const dur = Math.max(c.end - c.start, 0.2);
-            const ratio = Math.min(Math.max((t - c.start) / dur, 0.15), 1.0);
-            const visibleCount = Math.max(1, Math.ceil(words.length * ratio));
-            captionEl.textContent = words.slice(0, visibleCount).join(" ");
-          }} else {{
-            captionEl.textContent = "";
-          }}
+          captionEl.textContent = activeIdx !== -1 ? cues[activeIdx].text : "";
 
-          // 2. Tampilkan baris transkrip yang waktunya sudah tercapai oleh video
-          const unlocked = cues.filter(c => c.start <= t + 0.1);
-          if (unlocked.length !== lastRenderedCount || activeIdx !== lastActiveIdx) {{
-            lastRenderedCount = unlocked.length;
-            lastActiveIdx = activeIdx;
-
-            if (unlocked.length === 0) {{
-              cueListEl.innerHTML = '<div class="placeholder">Menunggu percakapan pada detik video ini...</div>';
+          const renderKey = `${{cues.length}}:${{activeIdx}}`;
+          if (renderKey !== lastRenderedKey) {{
+            lastRenderedKey = renderKey;
+            if (cues.length === 0) {{
+              cueListEl.innerHTML = '<div class="placeholder">Memproses transkrip...</div>';
             }} else {{
-              cueListEl.innerHTML = unlocked.map((c, idx) => {{
-                const isAct = (idx === activeIdx) ? "active" : "";
-                let displayTxt = c.text;
-                if (idx === activeIdx) {{
-                  const words = c.text.split(/\\s+/);
-                  const dur = Math.max(c.end - c.start, 0.2);
-                  const ratio = Math.min(Math.max((t - c.start) / dur, 0.15), 1.0);
-                  displayTxt = words.slice(0, Math.max(1, Math.ceil(words.length * ratio))).join(" ");
-                }}
+              cueListEl.innerHTML = cues.map((c, idx) => {{
+                const isAct = idx === activeIdx ? "active" : "";
                 return `<div class="cue-item ${{isAct}}" onclick="seekTo(${{c.start}})">
-                  <span class="cue-time">[${{fmtTime(c.start)}}]</span>${{displayTxt}}
+                  <span class="cue-time">[${{fmtTime(c.start)}}]</span>${{c.text}}
                 </div>`;
               }}).join("");
-              panelEl.scrollTop = panelEl.scrollHeight;
             }}
           }}
         }}
@@ -485,46 +576,40 @@ def render_synced_video_player(port: int, job_id: int):
     components.html(html_code, height=495)
 
 
-# ---------------------------------------------------------
-# 4. Sidebar Konfigurasi
-# ---------------------------------------------------------
 with st.sidebar:
     st.header("Pengaturan Model & Audio")
-    num_threads = st.slider("Jumlah Thread CPU", min_value=1, max_value=16, value=4)
-    chunk_sec = st.slider(
-        "Interval Update Subtitle Video (detik)",
+    num_threads = st.slider("Jumlah Thread CPU", min_value=1, max_value=16, value=8)
+    max_cue_sec = st.slider(
+        "Durasi Maksimal Baris Subtitle (detik)",
         min_value=2.0,
         max_value=8.0,
-        value=3.5,
+        value=4.0,
         step=0.5,
-        help="Durasi lebih pendek membuat kemunculan subtitle terasa lebih responsif.",
+        help="Memecah tampilan subtitle memakai timestamp token tanpa memotong audio di tengah kata.",
     )
     silence_threshold = st.number_input(
         "Ambang Hening / VAD (RMS)",
         min_value=0.000,
         max_value=0.050,
-        value=0.003,
+        value=0.002,
         step=0.001,
         format="%.3f",
     )
     apply_denoise = st.checkbox(
-        "Filter Peredam Bising FFmpeg",
-        value=True,
-        help="Mengurangi noise latar agar akurasi Perkutut TDT tetap terjaga.",
+        "Filter Peredam Bising FFmpeg (hanya untuk mic noisy)",
+        value=False,
+        help="Biarkan mati untuk podcast atau video yang audionya sudah bersih.",
     )
 
-st.title("🎙️ Real-Time Meeting Subtitles (Perkutut TDT 0.6B)")
+st.title("🎙️ Real-Time Meeting Subtitles (Perkutut TDT 0.6B v1.0)")
 st.caption(
-    "Transkripsi lokal Bahasa Indonesia & Code-Switching (Indo–Inggris) dengan sinkronisasi subtitle langsung."
+    "Perkutut v1.0 selective INT8 (910 MB, 128-mel) · Pause-aware chunking + token-timestamp subtitle sync."
 )
 
 tab_video, tab_mic = st.tabs(
     ["🎬 Video Meeting (Live Subtitle)", "🎤 Live Microphone Streaming"]
 )
 
-# =========================================================
-# TAB 1: UPLOAD VIDEO DENGAN LIVE SUBTITLE OVERLAY
-# =========================================================
 with tab_video:
     uploaded_video = st.file_uploader(
         "Unggah video rekaman rapat (.mp4, .mkv, .webm, .mov)",
@@ -533,12 +618,11 @@ with tab_video:
 
     if uploaded_video is not None:
         port, shared_state = get_media_sync_server()
-        file_sig = f"{uploaded_video.name}_{uploaded_video.size}_{chunk_sec}_{apply_denoise}"
+        file_sig = f"upload_{uploaded_video.name}_{uploaded_video.size}_{max_cue_sec}_{apply_denoise}"
 
         if st.session_state.get("active_video_sig") != file_sig:
             recognizer = load_recognizer(num_threads=num_threads)
 
-            # Simpan file ke direktori sementara persisten selama sesi
             if "work_dir" not in st.session_state:
                 st.session_state["work_dir"] = tempfile.mkdtemp()
 
@@ -549,7 +633,7 @@ with tab_video:
             with open(video_path, "wb") as f:
                 f.write(uploaded_video.getbuffer())
 
-            with st.spinner("Menyiapkan aliran audio & sinkronisasi subtitle..."):
+            with st.spinner("Menyiapkan audio 16 kHz mono & transkripsi Perkutut v1.0..."):
                 extract_audio_16k_mono(video_path, wav_path, apply_denoise=apply_denoise)
 
             new_job_id = shared_state["job_id"] + 1
@@ -559,7 +643,7 @@ with tab_video:
                     "cues": [],
                     "done": False,
                     "progress": 0.0,
-                    "rtf": 0.0,
+                    "rtfx": 0.0,
                     "job_id": new_job_id,
                 }
             )
@@ -573,7 +657,7 @@ with tab_video:
                     recognizer,
                     shared_state,
                     new_job_id,
-                    chunk_sec,
+                    max_cue_sec,
                     silence_threshold,
                 ),
                 daemon=True,
@@ -610,9 +694,6 @@ with tab_video:
                     use_container_width=True,
                 )
 
-# =========================================================
-# TAB 2: STREAMING MIKROFON REAL-TIME (LO-4 COMPLIANCE)
-# =========================================================
 with tab_mic:
     st.markdown(
         "Mode ini menangkap audio mikrofon secara kontinu dan memperbarui **teks parsial secara langsung saat Anda masih berbicara**."
@@ -651,7 +732,9 @@ with tab_mic:
                 )
                 history_box.markdown(md)
             else:
-                history_box.info("Belum ada kalimat final. Klik 'Mulai Live Streaming Mic' dan mulai berbicara.")
+                history_box.info(
+                    "Belum ada kalimat final. Klik 'Mulai Live Streaming Mic' dan mulai berbicara."
+                )
 
         render_mic_history()
 
@@ -659,7 +742,7 @@ with tab_mic:
             recognizer = load_recognizer(num_threads=num_threads)
             audio_q: queue.Queue = queue.Queue()
             sample_rate = 16000
-            block_size = int(sample_rate * 0.25)  # 250 ms per frame
+            block_size = int(sample_rate * 0.25)
 
             def audio_callback(indata, frames, time_info, status):
                 audio_q.put(indata[:, 0].copy())
@@ -692,21 +775,19 @@ with tab_mic:
                             silence_frames += 1
                             utterance_buf = np.concatenate([utterance_buf, frame])
 
-                    # Update partial transcription setiap ~0.75 detik ucapan baru
                     if (
                         len(utterance_buf) - last_infer_len >= int(sample_rate * 0.75)
                         and len(utterance_buf) >= int(sample_rate * 0.5)
                     ):
-                        partial_text = decode_chunk(recognizer, utterance_buf, sample_rate)
+                        partial_text = decode_text(recognizer, utterance_buf, sample_rate)
                         last_infer_len = len(utterance_buf)
                         if partial_text:
                             partial_box.warning(f"💬 *(Partial)* {partial_text}...")
 
-                    # Finalisasi kalimat jika jeda hening >= 1.0 detik (4 frame) atau durasi >= 9 detik
                     if len(utterance_buf) > 0 and (
-                        silence_frames >= 4 or len(utterance_buf) >= int(sample_rate * 9.0)
+                        silence_frames >= 4 or len(utterance_buf) >= int(sample_rate * 12.0)
                     ):
-                        final_text = decode_chunk(recognizer, utterance_buf, sample_rate)
+                        final_text = decode_text(recognizer, utterance_buf, sample_rate)
                         if final_text:
                             st.session_state.mic_history.append(
                                 {
